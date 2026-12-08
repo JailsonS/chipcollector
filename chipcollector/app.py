@@ -24,11 +24,12 @@ from .config import get_settings
 from .db import (Annotation, Chip, ChipLock, ExportJob, LocalRaster, Project, ReferenceLayer, User,
                  get_engine, get_session, utcnow)
 from .geo import grid_from_chip
-from .imagery import ImageryError, catalog, normalize_source, parse_palette, render_png
+from .imagery import (ImageryError, band_stretch, catalog, compose_png, has_timeline, normalize_source,
+                      parse_palette, render_png)
 from .layers import (LayerError, check_samples, count_values, inspect_layer, is_raster, norm_value, read_vector,
                      store_upload)
 from .sampling import SamplingParams, manual_chip, reference_to_pixels, sample_layer, samples_to_chips
-from .service import cache_path, chip_image, get_source
+from .service import cache_path, chip_image, chip_scene, chip_timeline, get_source, scene_cache_path
 
 STATIC = Path(__file__).parent / "static"
 
@@ -121,6 +122,25 @@ class AnnotationIn(BaseModel):
     comment: str = ""
 
 
+DATE_RE = r"^\d{4}-\d{2}-\d{2}$"
+
+
+class SelectedImage(BaseModel):
+    date: str = Field(pattern=DATE_RE)
+    id: str = ""
+
+
+class ImageSelectionIn(BaseModel):
+    source_id: str
+    images: list[SelectedImage] = Field(default_factory=list, max_length=200)
+
+
+class ImageSelectionPatch(BaseModel):
+    source_id: str
+    add: list[SelectedImage] = Field(default_factory=list, max_length=200)
+    remove: list[str] = Field(default_factory=list, max_length=200)
+
+
 class ExportIn(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     statuses: list[str] = Field(default_factory=lambda: ["done"])
@@ -135,6 +155,53 @@ class ExportIn(BaseModel):
 def _user_dict(u: User) -> dict:
     return {"id": u.id, "username": u.username, "full_name": u.full_name, "email": u.email,
             "is_admin": u.is_admin, "is_active": u.is_active, "drive_connected": bool(u.drive_token)}
+
+
+def _parse_stretch(text: str) -> list | None:
+    """'' -> None; 'lo,hi' -> [lo, hi] for every channel; 'r0,r1,g0,g1,b0,b1' -> one range per channel."""
+    if not text:
+        return None
+    try:
+        vals = [float(x) for x in text.split(",")]
+    except ValueError:
+        raise HTTPException(400, "Contraste inválido: use 'mín,máx'.")
+    if len(vals) == 2:
+        return vals
+    if len(vals) in (4, 6):
+        return [vals[i:i + 2] for i in range(0, len(vals), 2)]
+    raise HTTPException(400, "Contraste inválido: use 'mín,máx'.")
+
+
+def _parse_channel(spec: str) -> tuple[str, str]:
+    """'2024-01-01:ndfi' -> ('2024-01-01', 'ndfi')."""
+    import re
+    date, _, band = (spec or "").partition(":")
+    if not re.match(DATE_RE, date) or not band:
+        raise HTTPException(400, f"Canal inválido '{spec}': use AAAA-MM-DD:banda.")
+    return date, band
+
+
+def _timeline_source(project: Project, source_id: str | None) -> dict:
+    src = get_source(project, source_id)
+    if not has_timeline(src):
+        raise HTTPException(400, "A linha do tempo de imagens só está disponível para fontes do Google Earth Engine.")
+    return src
+
+
+def _store_selection(session: Session, p: Project, source_id: str, images: list[dict]) -> dict:
+    seen, out = set(), []
+    for im in sorted(images, key=lambda x: x["date"]):
+        if im["date"] not in seen:
+            seen.add(im["date"])
+            out.append({"date": im["date"], "id": str(im.get("id") or "")})
+    if len(out) > 200:
+        raise HTTPException(400, "Selecione no máximo 200 imagens por base.")
+    sel = dict(p.image_selection or {})
+    sel[source_id] = out
+    p.image_selection = sel  # novo dict: o SQLAlchemy só detecta a mudança da coluna JSON por atribuição
+    session.add(p)
+    session.commit()
+    return {"source_id": source_id, "images": out}
 
 
 def _project_or_404(session: Session, pid: int) -> Project:
@@ -756,7 +823,7 @@ def create_app() -> FastAPI:
             raise HTTPException(400, str(e))
         img = chip_image(session, p, c, src, refresh=refresh)
         bands = [b for b in rgb.split(",") if b] or src["rgb"]
-        st = [float(x) for x in stretch.split(",")] if stretch else src.get("stretch")
+        st = _parse_stretch(stretch) or [band_stretch(src, b) for b in bands[:3]]
         return Response(render_png(img, bands, st, pal or None), media_type="image/png",
                         headers={"Cache-Control": "private, max-age=3600"})
 
@@ -778,6 +845,80 @@ def create_app() -> FastAPI:
         chip_image(session, p, c, src)
         return FileResponse(cache_path(p, c, src), media_type="image/tiff",
                             filename=f"chip_{cid:06d}_{src['id']}.tif")
+
+    # ------------------------------------------------------------------ linha do tempo (GEE)
+    @app.get("/api/chips/{cid}/timeline")
+    def chip_timeline_api(cid: int, source: str = "", refresh: bool = False, user: User = Depends(current_user),
+                          session: Session = Depends(get_session)):
+        """Images of the source's period covering the chip (metadata only, cached per chip)."""
+        c = _chip_or_404(session, cid)
+        p = _project_or_404(session, c.project_id)
+        src = _timeline_source(p, source or None)
+        images = chip_timeline(p, c, src, refresh=refresh)
+        selected = (p.image_selection or {}).get(src["id"], [])
+        return {"source_id": src["id"], "sensor": src["sensor"], "start": src.get("start"), "end": src.get("end"),
+                "images": images, "selected": selected}
+
+    @app.put("/api/projects/{pid}/image-selection")
+    def set_image_selection(pid: int, body: ImageSelectionIn, user: User = Depends(current_user),
+                            session: Session = Depends(get_session)):
+        """Replaces the project's selected timeline images for one source (shared by everyone)."""
+        p = _project_or_404(session, pid)
+        src = _timeline_source(p, body.source_id)
+        return _store_selection(session, p, src["id"], [im.model_dump() for im in body.images])
+
+    @app.patch("/api/projects/{pid}/image-selection")
+    def patch_image_selection(pid: int, body: ImageSelectionPatch, user: User = Depends(current_user),
+                              session: Session = Depends(get_session)):
+        """Adds/removes images against the current selection, so simultaneous clicks of different
+        annotators don't overwrite each other."""
+        p = _project_or_404(session, pid)
+        src = _timeline_source(p, body.source_id)
+        session.refresh(p)
+        drop = set(body.remove)
+        cur = [im for im in (p.image_selection or {}).get(src["id"], []) if im.get("date") not in drop]
+        return _store_selection(session, p, src["id"], cur + [im.model_dump() for im in body.add])
+
+    @app.get("/api/chips/{cid}/scenes.png")
+    def chip_scenes_png(cid: int, source: str = "", r: str = "", g: str = "", b: str = "", stretch: str = "",
+                        palette: str = "", user: User = Depends(current_user), session: Session = Depends(get_session)):
+        """Composite of bands taken from (possibly) different timeline images: r/g/b = 'AAAA-MM-DD:banda'.
+        With `palette`, only `r` is used and shown as a single band."""
+        c = _chip_or_404(session, cid)
+        p = _project_or_404(session, c.project_id)
+        src = _timeline_source(p, source or None)
+        try:
+            pal = parse_palette(palette)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        specs = [x for x in ([r] if pal else [r, g, b]) if x]
+        if not specs:
+            raise HTTPException(400, "Informe ao menos um canal (r=AAAA-MM-DD:banda).")
+        chans = [_parse_channel(x) for x in specs]
+        dates = list(dict.fromkeys(d for d, _ in chans))
+        # cada data é buscada uma vez (e fica em cache); datas diferentes em paralelo
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(3, len(dates))) as ex:
+            imgs = dict(zip(dates, ex.map(lambda d: chip_scene(p, c, src, d), dates)))
+        arrays = []
+        for d, band in chans:
+            img = imgs[d]
+            if band not in img.band_names:
+                raise HTTPException(400, f"Banda '{band}' não existe na imagem de {d}.")
+            arrays.append(img.data[img.band_names.index(band)])
+        st = _parse_stretch(stretch) or [band_stretch(src, band) for _, band in chans]
+        return Response(compose_png(arrays, st, pal or None), media_type="image/png",
+                        headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/chips/{cid}/scene.tif")
+    def chip_scene_tif(cid: int, date: str = Query(..., pattern=DATE_RE), source: str = "",
+                       user: User = Depends(current_user), session: Session = Depends(get_session)):
+        c = _chip_or_404(session, cid)
+        p = _project_or_404(session, c.project_id)
+        src = _timeline_source(p, source or None)
+        chip_scene(p, c, src, date)
+        return FileResponse(scene_cache_path(p, c, src, date), media_type="image/tiff",
+                            filename=f"chip_{cid:06d}_{src['id']}_{date}.tif")
 
     @app.put("/api/chips/{cid}/annotation")
     def save_annotation(cid: int, body: AnnotationIn, user: User = Depends(current_user),

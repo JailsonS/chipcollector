@@ -185,13 +185,17 @@ In the list alongside you can, at any time:
 |---|---|---|
 | Microsoft Planetary Computer | Sentinel-2, Landsat 8/9, Landsat 5/7, Sentinel-1 | No |
 | Earth Search (AWS) | Sentinel-2 | No |
-| Google Earth Engine | Sentinel-2, Landsat, Sentinel-1, **Planet NICFI**, any collection | Yes, free for NGOs and research (configured on the server) |
+| Google Earth Engine | Sentinel-2, Landsat, **Landsat 32-day + NDFI**, Sentinel-1, **Planet NICFI**, any collection | Yes, free for NGOs and research (configured on the server) |
 | Local raster | Any GeoTIFF you upload | No |
 
 > [!TIP]
 > Create **two sources of the same target at different times** (e.g. dry and wet season, or
 > before and after). While annotating, the annotator switches between them with the **B** key or
 > overlays one on the other with *Compare with*.
+
+> [!TIP]
+> For forest degradation, use **Google Earth Engine → Landsat 32-day composites + fractions/NDFI/NBR**.
+> Every monthly image comes with the NDFI, NBR and fraction (GV, NPV, soil, shade) bands ready to display.
 
 > [!NOTE]
 > To use your own mosaic (drone, CBERS, downloaded NICFI), first upload the file under
@@ -348,6 +352,13 @@ In the right-hand panel:
 - **R, G, B, Min., Max.:** set the band composite and stretch. E.g. NIR in the red channel highlights vegetation;
 - **Compare with:** overlays another source, with a transparency slider;
 - **GeoTIFF:** downloads the chip image with all bands;
+- **Timeline** (Earth Engine sources only, under the chip): one dot per image of the period.
+  Click a dot to **select** the image and show it; right-click removes it from the selection.
+  `[` and `]` move to the previous/next image, `X` selects or removes the image on screen. The
+  selection is shared by the whole project and follows you from chip to chip;
+- **Display → Timeline images (RGB):** choose an image and a band for each channel, so you can mix
+  dates (e.g. R = January SWIR1, G = March NIR, B = June NDFI). **Timeline image — single band**
+  shows one band, such as NDFI, with a palette;
 - **Minimap:** shows where the chip is in the world;
 - **My latest:** lists what you annotated recently.
 

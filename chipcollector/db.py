@@ -40,6 +40,9 @@ class Project(SQLModel, table=True):
     annotators_per_chip: int = 1
     # Fontes de imagem — ver imagery/__init__.py
     image_sources: list[dict[str, Any]] = Field(default_factory=list, sa_column=Column(JSON))
+    # Imagens escolhidas na linha do tempo (fontes GEE), por id de fonte:
+    # {"landsat-ndfi": [{"date": "2024-01-01", "id": "20240101"}, ...]} — a data identifica a imagem em todos os chips
+    image_selection: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     created_by: Optional[int] = Field(default=None, foreign_key="user.id")
     created_at: datetime = Field(default_factory=utcnow)
 

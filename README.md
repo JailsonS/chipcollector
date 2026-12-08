@@ -131,13 +131,29 @@ language, add a dictionary and a button in `LANGS`.
 |---|---|---|
 | Microsoft Planetary Computer | free, no account (URLs signed automatically) | Sentinel‑2 L2A, Landsat 8/9 and 5/7 C2 L2, Sentinel‑1 RTC |
 | Element84 Earth Search (AWS Open Data) | free, no account | Sentinel‑2 L2A |
-| Google Earth Engine | free for NGOs, research and non-commercial use | Sentinel‑2 SR, Landsat 8/9 and 5/7, Sentinel‑1 GRD, Planet NICFI, custom collection |
+| Google Earth Engine | free for NGOs, research and non-commercial use | Sentinel‑2 SR, Landsat 8/9 and 5/7, **Landsat 32-day composites + NDFI/NBR**, Sentinel‑1 GRD, Planet NICFI, custom collection |
 | Local raster | GeoTIFF/COG upload | any (drone, CBERS, downloaded NICFI…) |
 
 Clouds are masked per pixel (SCL for Sentinel‑2, QA_PIXEL for Landsat) and the scenes in the
 period are composited by **median** or by **least cloudy scene** (gaps filled by the next ones).
 Each chip's imagery is downloaded on demand (reading only the required window of the COGs) and
 cached in `data/chips/`.
+
+**Image timeline (Earth Engine sources).** Besides the composite of the whole period, every GEE
+source shows a timeline under the chip with each individual image (scene or composite) of the
+period that covers the chip. Clicking an image adds it to the project's selected images (shared
+by the whole team) and shows it; `[` / `]` step through the timeline and `X` toggles the selection.
+With *Timeline images (RGB)* each channel picks its own image and band, so R can be January SWIR1,
+G March NIR and B June NDFI, rendered as one composite; *Timeline image — single band* shows one
+band (e.g. NDFI) with a palette. Only metadata is loaded for the timeline; each image's pixels are
+fetched once per chip and date, with all bands, and cached.
+
+**Landsat 32-day composites + NDFI** (`landsat-32day`, GEE only) uses
+`LANDSAT/COMPOSITES/C02/T1_L2_32DAY` (surface reflectance, about one image a month) and adds, to every
+image, the spectral-mixture fractions `gv`, `npv`, `soil`, `cloud`, `shade`, plus `gvs`, `ndfi`
+(clamped to −1…1) and `nbr`. The algorithm and endmembers are in
+[`imagery/landsat_ndfi.py`](chipcollector/imagery/landsat_ndfi.py), which also has `get_dam()` for
+per-pixel degradation frequency (share of images with NDFI below a threshold).
 
 ### Setting up Google Earth Engine
 

@@ -166,6 +166,34 @@ tr:last-child td { border-bottom: 0; }
 .toolstrip button { background: transparent; color: #172033; border-color: transparent; font-size: .82rem; padding: .38rem .75rem; }
 .toolstrip button:hover { background: #eef2f8; border-color: transparent; }
 .toolstrip button.active { background: #172033; color: #fff; }
+/* linha do tempo de imagens (fontes GEE), na base do mapa do chip */
+.timeline { position: absolute; left: .6rem; right: .6rem; bottom: .6rem; height: 5.3rem; box-sizing: border-box; z-index: 900;
+  color: #172033; background: rgba(255,255,255,.96); border-radius: 16px; box-shadow: 0 4px 18px rgba(0,0,0,.18); padding: .35rem .7rem .3rem; }
+/* com a linha do tempo, o mapa termina acima dela: o chip nunca fica coberto */
+.chipmap-wrap.has-tl #chipmap { bottom: 6.5rem; }
+.tl-head { display: flex; gap: .7rem; align-items: center; font-size: .8rem; min-height: 1.7rem; }
+.tl-head .muted { color: #5d6879; }
+.tl-head button { color: #172033; padding: .15rem .55rem; }
+.tl-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-track { display: flex; gap: 2px; overflow-x: auto; padding: 0 0 .2rem; scrollbar-width: thin;
+  background: linear-gradient(#dfe5ee, #dfe5ee) 0 1.42rem / 100% 2px no-repeat local; }
+.tl-item { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 3.1rem;
+  background: transparent; border: 0; border-radius: 9px; padding: .1rem .25rem; color: #172033; font-size: .7rem; }
+.tl-item:hover { background: #eef2f8; border: 0; }
+.tl-year { height: .85rem; font-size: .66rem; font-weight: 700; color: #5d6879; }
+.tl-dot { width: 12px; height: 12px; border-radius: 50%; border: 2px solid #2650c8; background: #fff; }
+.tl-item.sel .tl-dot { background: #2650c8; }
+.tl-item.shown .tl-dot { box-shadow: 0 0 0 3px #f4a261; }
+.tl-item.shown .tl-day { font-weight: 700; }
+.scene-chans { display: grid; gap: .35rem; }
+.scene-chan { display: grid; grid-template-columns: 2.6rem minmax(7.8rem, 1.3fr) minmax(0, 1fr); gap: .35rem; align-items: center; }
+.scene-chan label { margin: 0; }
+.scene-chan select { padding-left: .6rem; font-variant-numeric: tabular-nums; }
+.sel-list { display: flex; flex-wrap: wrap; gap: .3rem; }
+.sel-chip { display: inline-flex; align-items: center; gap: .1rem; background: var(--accent-soft); border-radius: 99px;
+  padding: .05rem .1rem .05rem .6rem; font-size: .78rem; }
+.sel-chip a { text-decoration: none; font-variant-numeric: tabular-nums; }
+.sel-chip button { padding: .05rem .45rem; }
 .side { overflow-y: auto; display: flex; flex-direction: column; gap: .8rem; padding-right: 2px; }
 .classbtns { display: grid; grid-template-columns: 1fr; gap: .4rem; }
 .classbtns button { justify-content: flex-start; border-radius: 14px; padding: .65rem .9rem; }

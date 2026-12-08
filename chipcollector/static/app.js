@@ -285,6 +285,7 @@ async function renderAnnotate(chipId) {
         <button data-t="fit" title="Enquadrar">⤢</button>
       </div>
       <div id="chipmsg" class="overlay-msg">Carregando…</div>
+      <div id="timeline" class="timeline hidden"></div>
     </div>
     <div class="side">
       <div class="card tight">
@@ -303,11 +304,14 @@ async function renderAnnotate(chipId) {
         <div class="field" style="margin:0"><label>Base de imagem <kbd>B</kbd></label><select id="srcSel">
           ${p.image_sources.map((s) => `<option value="${esc(s.id)}">${esc(s.label || s.id)}</option>`).join("")}</select></div>
         <div class="field" style="margin:0"><label>Visualização</label><select id="modeSel">
-          <option value="rgb">Composição RGB</option><option value="single">Banda única com paleta</option></select></div>
+          <option value="rgb">Composição RGB</option><option value="single">Banda única com paleta</option>
+          <option value="scenes" data-scene hidden>Imagens da linha do tempo (RGB)</option>
+          <option value="scene1" data-scene hidden>Imagem da linha do tempo — banda única</option></select></div>
         <div class="inline-fields" id="rgbBox"></div>
+        <div id="sceneBox" class="stack hidden"></div>
         <div id="singleBox" class="stack hidden">
           <div class="inline-fields">
-            <div><label>Banda</label><select id="bandSel"></select></div>
+            <div id="bandRow"><label>Banda</label><select id="bandSel"></select></div>
             <div><label>Paleta pronta</label><select id="palPreset"><option value="">—</option>
               ${Object.keys(PALETTES).map((k) => `<option value="${esc(k)}">${esc(k)}</option>`).join("")}</select></div>
           </div>
@@ -352,6 +356,7 @@ async function renderAnnotate(chipId) {
   A.labels = new Set();
   A.labelChosen = false;
   A.chipId = null;
+  A.selected = JSON.parse(JSON.stringify(p.image_selection || {}));  // imagens escolhidas na linha do tempo, por base
 
   if (seg) setupGeoman();
   bindAnnotateControls();
@@ -526,6 +531,8 @@ function onKey(e) {
   else if (k === "arrowleft") { gotoChip(A.prevId); e.preventDefault(); }
   else if (k === "arrowright") { gotoChip(A.nextId); e.preventDefault(); }
   else if (k === "n") openNext();
+  else if (k === "[" || k === "]") { stepTimeline(k === "]" ? 1 : -1); e.preventDefault(); }
+  else if (k === "x") toggleShownSelection();
   else if (p.annotation_type === "segmentation") {
     if (k === "p") setTool("poly");
     else if (k === "e") setTool("edit");
@@ -612,8 +619,12 @@ function sampleInfo(smp) {
 function fitChip() { if (A.bounds) A.map.fitBounds(A.bounds, { padding: [10, 10] }); }
 
 function imageUrl(srcId) {
-  const q = new URLSearchParams({ source: srcId });
   const v = viewState(srcId);
+  if (isSceneMode(v.mode)) {
+    const u = sceneUrl(srcId);
+    if (u || srcId === $("#srcSel").value) return u;  // base de comparação sem imagens escolhidas: usa o composto
+  }
+  const q = new URLSearchParams({ source: srcId });
   if (v.mode === "single" && v.band && v.palette?.length) {
     q.set("rgb", v.band); q.set("palette", v.palette.join(","));
   } else {
@@ -641,10 +652,13 @@ function viewState(srcId = $("#srcSel")?.value) {
 }
 function saveView() { try { localStorage.setItem(VIEW_KEY, JSON.stringify(VIEW)); } catch (_) {} }
 function syncModeUI() {
-  const v = viewState(), single = v.mode === "single";
-  $("#modeSel").value = v.mode;
-  $("#rgbBox").classList.toggle("hidden", single);
-  $("#singleBox").classList.toggle("hidden", !single);
+  const v = viewState(), m = v.mode;
+  $$("#modeSel option[data-scene]").forEach((o) => (o.hidden = o.disabled = !hasTimeline($("#srcSel").value)));
+  $("#modeSel").value = m;
+  $("#rgbBox").classList.toggle("hidden", m !== "rgb");
+  $("#singleBox").classList.toggle("hidden", m !== "single" && m !== "scene1");
+  $("#bandRow").classList.toggle("hidden", m !== "single");
+  $("#sceneBox").classList.toggle("hidden", !isSceneMode(m));
   $("#palRamp").style.background = `linear-gradient(to right, ${(v.palette || []).join(", ")})`;
 }
 function parsePalette(text) {
@@ -677,6 +691,12 @@ function loadOverlay(url) {
 
 async function loadImage(refreshBands = true) {
   const srcId = $("#srcSel").value, chipId = A.chipId;
+  const v0 = viewState(srcId);
+  if (isSceneMode(v0.mode) && !hasTimeline(srcId)) { v0.mode = "rgb"; saveView(); }
+  if (isSceneMode(v0.mode)) return loadSceneImage(srcId);
+  // linha do tempo: só metadados, carregados em paralelo ao composto do período
+  if (hasTimeline(srcId)) loadTimeline(srcId).catch(() => {}); else hideTimeline();
+  const tk = (A.imgTicket = (A.imgTicket || 0) + 1);
   const msg = $("#chipmsg");
   msg.classList.remove("hidden");
   msg.textContent = "Buscando imagem… (a primeira leitura de cada base pode levar alguns segundos)";
@@ -710,7 +730,7 @@ async function loadImage(refreshBands = true) {
     const url = imageUrl(srcId);
     await loadOverlay(url);
     if ($("#cmpSel").value === srcId && !refreshBands) loadCompare();
-    if (chipId !== A.chipId) return;
+    if (chipId !== A.chipId || tk !== A.imgTicket) return;
     if (A.imgLayer) A.map.removeLayer(A.imgLayer);
     A.imgLayer = L.imageOverlay(url, A.bounds, { pmIgnore: true, className: "pix", interactive: false }).addTo(A.map);
     A.imgLayer.bringToBack();
@@ -730,6 +750,253 @@ async function loadCompare() {
     A.cmpLayer = L.imageOverlay(url, A.bounds, { pmIgnore: true, opacity: Number($("#cmpOp").value), interactive: false }).addTo(A.map);
     if (A.imgLayer) A.cmpLayer.bringToFront();
   } catch (e) { fail(e); }
+}
+
+/* ---------------- linha do tempo (fontes do GEE): imagens individuais do período sobre o chip */
+const srcById = (id) => (S.project.image_sources || []).find((s) => s.id === id);
+const hasTimeline = (srcId) => { const s = srcById(srcId); return !!(s && S.config.catalog.providers[s.provider]?.timeline); };
+const isSceneMode = (m) => m === "scenes" || m === "scene1";
+const sceneBands = (im) => [...(im?.bands || []), ...(im?.derived_bands || [])];
+const defaultSingleBand = (bands) => (bands.includes("ndfi") ? "ndfi" : bands[0]);
+const selectedDates = (srcId) => (A.selected?.[srcId] || []).map((i) => i.date);
+const fmtDay = (d) => new Date(`${d}T00:00:00Z`).toLocaleDateString(LANG === "en" ? "en-GB" : "pt-BR", { day: "2-digit", month: "short", timeZone: "UTC" });
+function setTimelineVisible(on) {
+  const box = $("#timeline");
+  if (!box || box.classList.contains("hidden") === !on) return;
+  box.classList.toggle("hidden", !on);
+  box.parentElement.classList.toggle("has-tl", on);
+  A.map.invalidateSize(); fitChip();
+}
+function hideTimeline() { setTimelineVisible(false); }
+
+function shownDates(srcId) {
+  const v = viewState(srcId);
+  if (v.mode === "scenes") return (v.chans || []).filter(Boolean).map((c) => c.date);
+  if (v.mode === "scene1") return v.chan1 ? [v.chan1.date] : [];
+  return [];
+}
+
+async function loadTimeline(srcId = $("#srcSel").value, refresh = false) {
+  const key = `${A.chipId}:${srcId}`;
+  if (!refresh && A.tl?.key === key) { drawTimeline(); return A.tl; }
+  if (!refresh && A.tlPending?.key === key) return A.tlPending.promise;
+  const box = $("#timeline"), chipId = A.chipId;
+  setTimelineVisible(true);
+  box.innerHTML = `<div class="tl-head"><b>Linha do tempo</b><span class="muted">Buscando imagens disponíveis…</span></div>`;
+  const q = new URLSearchParams({ source: srcId });
+  if (refresh) q.set("refresh", "true");
+  const promise = api(`/api/chips/${chipId}/timeline?${q}`).then((r) => {
+    if (chipId !== A.chipId) return null;
+    A.tl = { key, srcId, images: r.images, byDate: Object.fromEntries(r.images.map((i) => [i.date, i])) };
+    A.selected[srcId] = r.selected;
+    if ($("#srcSel").value === srcId) drawTimeline();
+    return A.tl;
+  }).catch((e) => {
+    if (chipId === A.chipId && $("#srcSel").value === srcId)
+      box.innerHTML = `<div class="tl-head"><b>Linha do tempo</b><span class="danger">⚠ ${esc(e.message)}</span><div class="spacer"></div>
+        <button class="ghost small" id="tlRefresh" title="Tentar de novo">↻</button></div>`, $("#tlRefresh").onclick = () => loadTimeline(srcId, true).catch(fail);
+    throw e;
+  }).finally(() => { if (A.tlPending?.promise === promise) A.tlPending = null; });
+  A.tlPending = { key, promise };
+  return promise;
+}
+
+function drawTimeline() {
+  const tl = A.tl, box = $("#timeline");
+  if (!tl || tl.srcId !== $("#srcSel").value) return;
+  setTimelineVisible(true);
+  const sel = new Set(selectedDates(tl.srcId)), shown = new Set(shownDates(tl.srcId));
+  let lastYear = "";
+  const items = tl.images.map((im) => {
+    const y = im.date.slice(0, 4), yl = y !== lastYear ? y : "";
+    lastYear = y;
+    const tip = [im.date, im.n_scenes > 1 ? t("{n} cenas", { n: im.n_scenes }) : im.id,
+      im.cloud != null ? t("nuvens {c}%", { c: Math.round(im.cloud) }) : ""].filter(Boolean).join(" · ");
+    return `<button class="tl-item${sel.has(im.date) ? " sel" : ""}${shown.has(im.date) ? " shown" : ""}" data-date="${im.date}" title="${esc(tip)}" translate="no">
+      <span class="tl-year">${yl}</span><span class="tl-dot"></span><span class="tl-day">${esc(fmtDay(im.date))}</span></button>`;
+  }).join("");
+  const nSel = tl.images.filter((i) => sel.has(i.date)).length;
+  box.innerHTML = `<div class="tl-head"><b>Linha do tempo</b>
+      <span class="muted">${esc(t("{n} imagens · {s} selecionadas", { n: tl.images.length, s: nSel }))}</span>
+      <span class="muted tl-hint">${esc(t("clique: selecionar e exibir · clique direito: remover · [ ] navegar"))}</span>
+      <div class="spacer"></div><button class="ghost small" id="tlRefresh" title="Buscar a lista de imagens de novo">↻</button></div>
+    <div class="tl-track">${items || `<span class="muted small">Nenhuma imagem no período para este chip.</span>`}</div>`;
+  $$(".tl-item", box).forEach((b) => {
+    b.onclick = () => timelineClick(b.dataset.date);
+    b.oncontextmenu = (e) => { e.preventDefault(); if (sel.has(b.dataset.date)) setSelected(b.dataset.date, false); };
+  });
+  $("#tlRefresh").onclick = () => loadTimeline(tl.srcId, true).catch(fail);
+  const track = $(".tl-track", box), cur = $(".tl-item.shown", box);
+  if (cur) track.scrollLeft = cur.offsetLeft - track.clientWidth / 2 + cur.offsetWidth / 2;
+}
+
+async function timelineClick(date) {
+  if (!selectedDates(A.tl.srcId).includes(date)) await setSelected(date, true);
+  showScene(date);
+}
+
+async function setSelected(date, on) {
+  const srcId = A.tl.srcId;
+  const body = on ? { source_id: srcId, add: [{ date, id: A.tl.byDate[date]?.id || "" }] } : { source_id: srcId, remove: [date] };
+  try {
+    const r = await api(`/api/projects/${S.project.id}/image-selection`, { method: "PATCH", body });
+    A.selected[srcId] = r.images;
+    S.project.image_selection = { ...(S.project.image_selection || {}), [srcId]: r.images };
+  } catch (e) { fail(e); return; }
+  drawTimeline(); renderSceneControls();
+}
+
+/* exibe uma imagem da linha do tempo, mantendo as bandas escolhidas para cada canal */
+function showScene(date) {
+  const srcId = $("#srcSel").value, v = viewState(srcId), im = A.tl?.byDate[date];
+  if (!im) return;
+  const bands = sceneBands(im);
+  if (v.mode === "scene1") {
+    v.chan1 = { date, band: v.chan1 && bands.includes(v.chan1.band) ? v.chan1.band : defaultSingleBand(bands) };
+  } else {
+    v.mode = "scenes";
+    const rgb = (srcById(srcId).rgb || []).filter((b) => bands.includes(b));
+    const def = rgb.length >= 3 ? rgb : bands.slice(0, 3);
+    v.chans = [0, 1, 2].map((i) => ({ date, band: v.chans?.[i] && bands.includes(v.chans[i].band) ? v.chans[i].band : def[i] }));
+  }
+  saveView(); loadImage(false);
+}
+
+function stepTimeline(dir) {
+  const tl = A.tl;
+  if (!tl || !tl.images.length || tl.srcId !== $("#srcSel").value) return;
+  const cur = shownDates(tl.srcId)[0];
+  const i = tl.images.findIndex((im) => im.date === cur);
+  const j = i < 0 ? (dir > 0 ? 0 : tl.images.length - 1) : Math.min(tl.images.length - 1, Math.max(0, i + dir));
+  if (j !== i) showScene(tl.images[j].date);
+}
+
+function toggleShownSelection() {
+  const tl = A.tl;
+  if (!tl || tl.srcId !== $("#srcSel").value) return;
+  const d = shownDates(tl.srcId)[0];
+  if (d) setSelected(d, !selectedDates(tl.srcId).includes(d));
+}
+
+/* garante canais válidos (data existente neste chip + banda existente na imagem) */
+function ensureSceneChans(srcId) {
+  const v = viewState(srcId), tl = A.tl;
+  const ok = (c) => c && tl.byDate[c.date] && sceneBands(tl.byDate[c.date]).includes(c.band);
+  const sel = selectedDates(srcId).filter((d) => tl.byDate[d]);
+  const fallback = sel[sel.length - 1];  // a mais recente das selecionadas
+  if (v.mode === "scenes" && !(v.chans?.length === 3 && v.chans.every(ok))) {
+    const date = (v.chans || []).map((c) => c?.date).find((d) => tl.byDate[d]) || fallback;
+    if (!date) v.chans = null;
+    else {
+      const bands = sceneBands(tl.byDate[date]);
+      const rgb = (srcById(srcId).rgb || []).filter((b) => bands.includes(b));
+      const def = rgb.length >= 3 ? rgb : bands.slice(0, 3);
+      v.chans = [0, 1, 2].map((i) => {
+        const c = v.chans?.[i];
+        if (ok(c)) return c;
+        const d = c && tl.byDate[c.date] ? c.date : date;
+        const b = sceneBands(tl.byDate[d]);
+        return { date: d, band: b.includes(def[i]) ? def[i] : b[0] };
+      });
+    }
+  }
+  if (v.mode === "scene1" && !ok(v.chan1)) {
+    const date = v.chan1 && tl.byDate[v.chan1.date] ? v.chan1.date : fallback;
+    if (!date) v.chan1 = null;
+    else { const b = sceneBands(tl.byDate[date]); v.chan1 = { date, band: b.includes(v.chan1?.band) ? v.chan1.band : defaultSingleBand(b) }; }
+  }
+  if (!v.palette?.length) v.palette = PALETTES.NDVI.slice();
+  saveView();
+}
+
+function sceneUrl(srcId) {
+  const v = viewState(srcId), q = new URLSearchParams({ source: srcId });
+  if (v.mode === "scenes") {
+    if (!(v.chans?.length === 3 && v.chans.every(Boolean))) return null;
+    ["r", "g", "b"].forEach((k, i) => q.set(k, `${v.chans[i].date}:${v.chans[i].band}`));
+  } else {
+    if (!v.chan1 || !v.palette?.length) return null;
+    q.set("r", `${v.chan1.date}:${v.chan1.band}`); q.set("palette", v.palette.join(","));
+  }
+  if (v.stretch?.length === 2) q.set("stretch", v.stretch.join(","));
+  return `/api/chips/${A.chipId}/scenes.png?${q}`;
+}
+
+/* seletores de imagem + banda por canal; cada canal pode vir de uma data diferente */
+function renderSceneControls() {
+  const srcId = $("#srcSel").value, v = viewState(srcId), box = $("#sceneBox");
+  if (!isSceneMode(v.mode) || !A.tl || A.tl.srcId !== srcId) return;
+  const tl = A.tl;
+  const sel = (A.selected[srcId] || []).filter((i) => tl.byDate[i.date]);
+  const hiddenSel = (A.selected[srcId] || []).length - sel.length;
+  const chans = v.mode === "scenes" ? (v.chans || [null, null, null]) : [v.chan1];
+  const labels = v.mode === "scenes" ? ["R", "G", "B"] : [t("Imagem")];
+  const dateOpts = (cur) => {
+    const ds = [...new Set([...sel.map((i) => i.date), ...(cur ? [cur] : [])])].sort();
+    return ds.length ? ds.map((d) => `<option value="${d}" ${d === cur ? "selected" : ""}>${d}${selectedDates(srcId).includes(d) ? "" : " *"}</option>`).join("")
+      : `<option value="">—</option>`;
+  };
+  const bandOpts = (c) => {
+    const im = c && tl.byDate[c.date];
+    if (!im) return `<option value="">—</option>`;
+    const opt = (b) => `<option ${b === c.band ? "selected" : ""}>${esc(b)}</option>`;
+    return `<optgroup label="${esc(t("espectrais"))}">${im.bands.map(opt).join("")}</optgroup>` +
+      (im.derived_bands?.length ? `<optgroup label="${esc(t("derivadas"))}">${im.derived_bands.map(opt).join("")}</optgroup>` : "");
+  };
+  box.innerHTML = `${!sel.length ? `<p class="small muted" style="margin:0">Clique nas imagens da linha do tempo para selecioná-las.</p>` : ""}
+    <div class="scene-chans">${chans.map((c, i) => `<div class="scene-chan"><label>${esc(labels[i])}</label>
+      <select data-i="${i}" data-k="date" translate="no" title="Imagem de origem">${dateOpts(c?.date)}</select>
+      <select data-i="${i}" data-k="band" translate="no" title="Banda">${bandOpts(c)}</select></div>`).join("")}</div>
+    ${sel.length ? `<div class="sel-list" translate="no">${sel.map((i) => `<span class="sel-chip"><a href="#" data-show="${i.date}" title="${esc(t("Exibir esta imagem"))}">${i.date}</a><button class="ghost small" data-rm="${i.date}" title="${esc(t("Remover da seleção"))}">×</button></span>`).join("")}</div>` : ""}
+    ${hiddenSel > 0 ? `<p class="small muted" style="margin:0">${esc(t("{n} imagem(ns) selecionada(s) sem cobertura neste chip.", { n: hiddenSel }))}</p>` : ""}`;
+  $$("#sceneBox select").forEach((s) => (s.onchange = () => {
+    const i = Number(s.dataset.i), cur = v.mode === "scenes" ? v.chans : [v.chan1];
+    const c = { ...(cur?.[i] || {}) };
+    c[s.dataset.k] = s.value;
+    if (s.dataset.k === "date") {  // mantém a banda se a nova imagem a tiver
+      const b = sceneBands(tl.byDate[c.date]);
+      if (!b.includes(c.band)) c.band = v.mode === "scene1" ? defaultSingleBand(b) : b[0];
+    }
+    if (v.mode === "scenes") { v.chans = v.chans || [c, c, c]; v.chans[i] = c; } else v.chan1 = c;
+    saveView(); loadImage(false);
+  }));
+  $$("#sceneBox [data-show]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); showScene(a.dataset.show); }));
+  $$("#sceneBox [data-rm]").forEach((b) => (b.onclick = () => setSelected(b.dataset.rm, false)));
+}
+
+async function loadSceneImage(srcId) {
+  const chipId = A.chipId, msg = $("#chipmsg");
+  const tk = (A.imgTicket = (A.imgTicket || 0) + 1);
+  A.rgbSrc = null;  // ao voltar ao composto do período, recarrega bandas/metadados
+  msg.classList.remove("hidden");
+  msg.textContent = t("Buscando a linha do tempo…");
+  try {
+    const tl = await loadTimeline(srcId);
+    if (!tl || chipId !== A.chipId || tk !== A.imgTicket) return;
+    ensureSceneChans(srcId);
+    const v = viewState(srcId);
+    syncModeUI(); renderSceneControls(); drawTimeline();
+    $("#palInput").value = (v.palette || []).join(", ");
+    $("#stMin").value = v.stretch ? v.stretch[0] : ""; $("#stMax").value = v.stretch ? v.stretch[1] : "";
+    $("#stMin").placeholder = $("#stMax").placeholder = t("por banda");
+    const url = sceneUrl(srcId);
+    const dates = [...new Set(shownDates(srcId))].sort();
+    $("#imgMeta").innerHTML = dates.map((d) => `<a href="/api/chips/${chipId}/scene.tif?${new URLSearchParams({ source: srcId, date: d })}" translate="no">GeoTIFF ${d}</a>`).join(" · ");
+    if (!url) {
+      if (A.imgLayer) { A.map.removeLayer(A.imgLayer); A.imgLayer = null; }
+      msg.textContent = tl.images.length ? t("Clique em uma imagem da linha do tempo para exibi-la.") : t("Nenhuma imagem no período para este chip.");
+      return;
+    }
+    msg.textContent = t("Buscando imagem… (cada data é buscada uma vez e fica em cache)");
+    await loadOverlay(url);
+    if (chipId !== A.chipId || tk !== A.imgTicket) return;
+    if (A.imgLayer) A.map.removeLayer(A.imgLayer);
+    A.imgLayer = L.imageOverlay(url, A.bounds, { pmIgnore: true, className: "pix", interactive: false }).addTo(A.map);
+    A.imgLayer.bringToBack();
+    msg.classList.add("hidden");
+  } catch (e) {
+    if (tk === A.imgTicket) msg.textContent = `⚠ ${e.message}`;
+  }
 }
 
 function useReference() {
