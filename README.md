@@ -22,7 +22,7 @@ deforestation, land use and land cover…) and both common approaches are suppor
 | **3. Reference data** | Upload **vector** layers (GPKG, GeoJSON, zipped Shapefile, KML, FlatGeobuf, GeoParquet) or categorical **raster** layers (GeoTIFF, e.g. MapBiomas, PRODES). Each layer has a role: **pre-stratified sample** made outside the system (points and/or polygons; the admin picks the stratum field and the reference class field, and each feature becomes a chip) or **reference to sample from** (the system stratifies by class and draws the chips). A check validates fields, geometries, samples without a stratum, duplicates and overlaps before generating. |
 | **4a. Chip size** | Set per project (pixels) + resolution (m/pixel). Grid aligned to the local UTM zone. |
 | **4b. Number of classes** | Single class (presence/absence) or multiple classes, with one or several classes per chip. |
-| **4c. Different imagery sources** | Each project has several “imagery sources” (sensor + period + clouds + composite). Sensors: **Sentinel‑2, Landsat 8/9, Landsat 5/7, Sentinel‑1** (Planetary Computer, free), Sentinel‑2 (Earth Search/AWS, free), **Google Earth Engine** (free for NGOs: S2, Landsat, S1, **Planet NICFI**, any collection) and **local rasters**. Switch source, RGB composite or **single band with a colour palette** (presets or your own list of hex codes), stretch and compare with transparency while annotating. |
+| **4c. Different imagery sources** | Each project has several “imagery sources” (sensor + period + clouds + composite). Sensors: **Sentinel‑2, Landsat 8/9, Landsat 5/7, Sentinel‑1** (Planetary Computer, free), Sentinel‑2 (Earth Search/AWS, free), **Google Earth Engine** (free for NGOs: S2, Landsat, **Landsat 32-day composites with NDFI/NBR and mixture fractions**, S1, **Planet NICFI**, any collection) and **local rasters**. Switch source, RGB composite or **single band with a colour palette** (presets or your own list of hex codes), stretch and compare with transparency while annotating. For Earth Engine sources, a **timeline** of the individual images lets the team select dates and build composites that **mix bands from different dates** (e.g. R = January SWIR1, G = March NIR, B = June NDFI). |
 | **4d. Annotation type** | **Segmentation:** draw, edit, cut and delete polygons; the *Use reference* button copies the polygons from the reference layer for **refinement**. **Classification:** binary presence/absence (or multiclass) label via keyboard shortcut. *Unsure* and *Skip* statuses. |
 | **5. Export** | .zip package with a multiband GeoTIFF per chip/source, GeoTIFF masks, **COCO JSON**, `labels.csv`, GeoJSON, train/val/test split and metadata with authorship. Local download and upload to **Google Drive** (per-user OAuth or service account). Also available from the command line. |
 
@@ -83,6 +83,10 @@ docker compose exec app chipcollector create-user maria --password "password123"
 
 > Requirements without Docker: Python ≥ 3.10. The `rasterio`, `pyogrio` and `pyproj` wheels
 > already bundle GDAL/PROJ — there is no need to install GDAL on the system.
+> ChipCollector always uses the PROJ/GDAL data shipped with rasterio, even if another
+> installation (e.g. an active Anaconda environment) sets `PROJ_LIB`/`PROJ_DATA`/`GDAL_DATA`; this
+> avoids the *"proj.db … comes from another PROJ installation"* error. Set `CHIPS_KEEP_PROJ_ENV=1`
+> to use the external paths instead.
 
 ## Workflow
 
@@ -90,7 +94,9 @@ docker compose exec app chipcollector create-user maria --password "password123"
    annotators per chip.
 2. **Set up → Imagery**: add one or more imagery sources (e.g. *Sentinel‑2 dry season 2024*,
    *Landsat 2015*, *NICFI 2023‑06*). All of them are resampled to the chip grid, so an annotation
-   made on one sensor holds for the others.
+   made on one sensor holds for the others. Bands, RGB and stretch belong to the sensor: changing a
+   source's sensor resets them to that sensor's defaults, and saving a source with bands from another
+   sensor is refused with the list of available bands.
 3. **Set up → Reference layers and samples**: upload the layer and set its role.
    - *Pre-stratified sample* (sampling design done outside the system): choose the stratum field
      and, if there is one, the reference class field. Click **Check** to validate the file.
@@ -101,7 +107,9 @@ docker compose exec app chipcollector create-user maria --password "password123"
      features), minimum spacing and placement.
    In both cases, map the file's classes to the project classes (pre-labelling, shown as a dashed
    reference). Chips can also be created with a single click on the **Map** tab.
-5. **Annotate**: each user gets the next free chip in the queue (filterable by stratum).
+5. **Annotate**: each user gets the next free chip in the queue (filterable by stratum). With an
+   Earth Engine source, pick images on the timeline under the chip and choose *Timeline images
+   (RGB)* or *Timeline image — single band* under **Display**.
 6. **Export**: choose imagery sources, status, train/val/test split and destination.
 
 ### Language
@@ -123,6 +131,8 @@ language, add a dictionary and a button in `LANGS`.
 | `←` / `→` | previous / next chip (by id, within the stratum filter) |
 | `N` | next pending chip in the queue |
 | `R` | show/hide reference |
+| `[` / `]` | previous / next image on the timeline (Earth Engine sources) |
+| `X` | select / remove the timeline image on screen |
 | `P` / `E` / `Del` / `Esc` | polygon / edit / delete / exit the tool |
 
 ## Imagery sources
@@ -163,6 +173,8 @@ per-pixel degradation frequency (share of images with NDFI below a threshold).
    - service account: create the JSON key and set `CHIPS_GEE_SERVICE_ACCOUNT` and `CHIPS_GEE_KEY_FILE`;
    - or user credentials: run `earthengine authenticate` once on the server machine.
 3. Set `CHIPS_GEE_PROJECT=<project-id>`.
+   For NDFI, add a source with provider *Google Earth Engine* and sensor *Landsat C2 L2 compostos de
+   32 dias + frações/NDFI/NBR*.
 4. For **Planet NICFI** (tropics, 4.77 m, monthly), request free access at
    <https://www.planet.com/nicfi/> with the same account and use the *GEE → Planet NICFI* source
    (default collection `projects/planet-nicfi/assets/basemaps/americas`).
@@ -215,7 +227,8 @@ Command line: `chipcollector export <project_id> --out ./exports [--source s2-20
 
 See [`.env.example`](.env.example). Main ones: `CHIPS_DATA_DIR` (data, cache and SQLite),
 `CHIPS_DATABASE_URL` (PostgreSQL for large teams: `pip install -e ".[postgres]"`),
-`CHIPS_ALLOW_SIGNUP`, `CHIPS_LOCK_MINUTES`, `CHIPS_PUBLIC_URL`, `CHIPS_GEE_*`, `CHIPS_DRIVE_*`.
+`CHIPS_ALLOW_SIGNUP`, `CHIPS_LOCK_MINUTES`, `CHIPS_PUBLIC_URL`, `CHIPS_GEE_*`, `CHIPS_DRIVE_*`,
+`CHIPS_KEEP_PROJ_ENV` (keep external PROJ/GDAL data paths).
 
 For use on a public server, put it behind an HTTPS proxy (Caddy/Nginx) and set
 `CHIPS_PUBLIC_URL=https://…`, `CHIPS_SECRET_KEY` and `CHIPS_ALLOW_SIGNUP=false`.
@@ -225,19 +238,24 @@ For use on a public server, put it behind an HTTPS proxy (Caddy/Nginx) and set
 ```
 chipcollector/
 ├── app.py          REST API (FastAPI) + serves the interface
-├── db.py           models: User, Project, ReferenceLayer, LocalRaster, Chip, ChipLock, Annotation, ExportJob
+├── db.py           models: User, Project (incl. timeline image selection), ReferenceLayer, LocalRaster,
+│                   Chip, ChipLock, Annotation, ExportJob
 ├── auth.py         login/session, roles
 ├── layers.py       reading and inspecting vector/raster layers
 ├── sampling.py     stratified sampling, background chips, clipping the reference per chip
 ├── geo.py          chip grid in UTM, pixel ↔ map conversions
-├── imagery/        imagery sources: stac.py (Planetary Computer/Earth Search), gee.py, local.py
+├── imagery/        imagery sources: stac.py (Planetary Computer/Earth Search), gee.py, local.py,
+│                   landsat_ndfi.py (Landsat 32-day fractions, NDFI, NBR, degradation frequency)
 ├── export.py       training package (GeoTIFF, masks, COCO, CSV, GeoJSON)
 ├── drive.py        upload to Google Drive
 ├── cli.py          serve | create-user | export | demo
 └── static/         interface (HTML/CSS/JS + bundled Leaflet/Geoman)
 ```
 
-The API is documented automatically at `http://localhost:8000/docs`.
+The API is documented automatically at `http://localhost:8000/docs`. Timeline endpoints:
+`GET /api/chips/{id}/timeline?source=` (image metadata), `PUT`/`PATCH /api/projects/{id}/image-selection`
+(selected images), `GET /api/chips/{id}/scenes.png?source=&r=DATE:band&g=…&b=…` (composite of bands
+from different dates; add `palette=` for a single band) and `GET /api/chips/{id}/scene.tif?source=&date=`.
 
 Libraries: FastAPI, SQLModel/SQLAlchemy, rasterio/GDAL, GeoPandas, Shapely, pyproj,
 pystac‑client, planetary‑computer, earthengine‑api, google‑api‑python‑client, Pillow, NumPy,
@@ -252,7 +270,9 @@ pytest -q
 
 The tests cover the full workflow (accounts, project, vector/raster upload, chip generation,
 multi-user queue with reservation, segmentation and classification annotation, export and the
-contents of the masks/COCO) using synthetic data, with no network dependency.
+contents of the masks/COCO) using synthetic data, with no network dependency. The Earth Engine
+timeline (listing, caching, selection, cross-date composites) is tested with Earth Engine mocked;
+the `ee` expressions themselves need a real Earth Engine account to run.
 
 ## License
 
