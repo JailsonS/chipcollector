@@ -26,6 +26,20 @@ const I18N = { en: {
   "Banda": "Band", "Paleta pronta": "Preset palette", "Cores (hex, separadas por vírgula)": "Colours (hex, comma-separated)",
   "Cor inválida na paleta: {c}": "Invalid colour in palette: {c}", "Informe pelo menos 2 cores.": "Enter at least 2 colours.",
   "Cinza": "Grey", "Água": "Water", "Divergente": "Diverging",
+  // ---------------------------------------------------------------- linha do tempo (GEE)
+  "Imagens da linha do tempo (RGB)": "Timeline images (RGB)", "Imagem da linha do tempo — banda única": "Timeline image — single band",
+  "Linha do tempo": "Timeline", "Buscando imagens disponíveis…": "Finding available images…",
+  "Buscando a linha do tempo…": "Loading the timeline…", "{n} cenas": "{n} scenes", "nuvens {c}%": "clouds {c}%",
+  "{n} imagens · {s} selecionadas": "{n} images · {s} selected",
+  "clique: selecionar e exibir · clique direito: remover · [ ] navegar": "click: select and show · right-click: remove · [ ] browse",
+  "Buscar a lista de imagens de novo": "Fetch the image list again", "Tentar de novo": "Try again",
+  "Nenhuma imagem no período para este chip.": "No images in the period for this chip.",
+  "Clique nas imagens da linha do tempo para selecioná-las.": "Click images on the timeline to select them.",
+  "Clique em uma imagem da linha do tempo para exibi-la.": "Click an image on the timeline to show it.",
+  "Imagem": "Image", "Imagem de origem": "Source image", "espectrais": "spectral", "derivadas": "derived",
+  "Exibir esta imagem": "Show this image", "Remover da seleção": "Remove from selection",
+  "{n} imagem(ns) selecionada(s) sem cobertura neste chip.": "{n} selected image(s) don't cover this chip.",
+  "por banda": "per band", "Buscando imagem… (cada data é buscada uma vez e fica em cache)": "Fetching image… (each date is fetched once and cached)",
 
   // ---------------------------------------------------------------- entrada
   "Amostras de referência para modelos de IA, coletadas em equipe.": "Reference samples for AI models, collected as a team.",
@@ -169,6 +183,7 @@ const I18N = { en: {
   "Landsat 8/9 OLI Collection 2 L2 (30 m)": "Landsat 8/9 OLI Collection 2 L2 (30 m)",
   "Landsat 5/7 TM/ETM+ Collection 2 L2 (30 m) — séries históricas": "Landsat 5/7 TM/ETM+ Collection 2 L2 (30 m) — historical series",
   "Planet NICFI mosaicos trópicos (4,77 m, mensal) — somente GEE": "Planet NICFI tropical mosaics (4.77 m, monthly) — GEE only",
+  "Landsat C2 L2 compostos de 32 dias + frações/NDFI/NBR (30 m) — somente GEE": "Landsat C2 L2 32-day composites + fractions/NDFI/NBR (30 m) — GEE only",
   "Coleção personalizada (GEE)": "Custom collection (GEE)", "Raster local enviado pelo usuário": "Local raster uploaded by the user",
   "Raster local": "Local raster", "Microsoft Planetary Computer (STAC, gratuito)": "Microsoft Planetary Computer (STAC, free)",
   "Element84 Earth Search / AWS Open Data (STAC, gratuito)": "Element84 Earth Search / AWS Open Data (STAC, free)",
@@ -205,6 +220,10 @@ const I18N = { en: {
   "Google Drive não conectado. Conecte sua conta em 'Exportar' ou configure uma conta de serviço.": "Google Drive is not connected. Connect your account under 'Export' or set up a service account.",
   "Nenhum arquivo geoespacial reconhecido (use GPKG, GeoJSON, SHP, KML, FGB, Parquet ou GeoTIFF).": "No recognised geospatial file (use GPKG, GeoJSON, SHP, KML, FGB, Parquet or GeoTIFF).",
   "Nenhuma cena encontrada no GEE para o período/nuvens escolhidos.": "No GEE scenes found for the chosen period/cloud limit.",
+  "A linha do tempo de imagens só está disponível para fontes do Google Earth Engine.": "The image timeline is only available for Google Earth Engine sources.",
+  "Informe ao menos um canal (r=AAAA-MM-DD:banda).": "Give at least one channel (r=YYYY-MM-DD:band).",
+  "Contraste inválido: use 'mín,máx'.": "Invalid stretch: use 'min,max'.",
+  "Selecione no máximo 200 imagens por base.": "Select at most 200 images per source.",
   "Nenhuma cena encontrada para o período/nuvens escolhidos. Amplie o período ou o limite de nuvens.": "No scenes found for the chosen period/cloud limit. Widen the period or the cloud limit.",
   "Não há anotações com os status escolhidos para exportar.": "There are no annotations with the chosen status to export.",
   "Raster com mais de 512 valores distintos — use um raster categórico (classes inteiras).": "Raster has more than 512 distinct values — use a categorical raster (integer classes).",
@@ -257,6 +276,10 @@ const SERVER_PATTERNS = { en: [
   [/^(\d+) feição\(ões\) sem classe não serão sorteadas\.$/, "$1 feature(s) without a class will not be sampled."],
   [/^O campo do estrato tem (\d+) valores diferentes para (\d+) amostras: parece um identificador, não um estrato\.$/, "The stratum field has $1 different values for $2 samples: it looks like an identifier, not a stratum."],
   [/^Erro interno \((.*)\)\. Veja o log do servidor\.$/, "Internal error ($1). See the server log."],
+  [/^Nenhuma imagem do GEE em (.*) para este chip\.$/, "No GEE image on $1 for this chip."],
+  [/^Banda '(.*)' não existe na imagem de (.*)\.$/, "Band '$1' does not exist in the $2 image."],
+  [/^Canal inválido '(.*)': use AAAA-MM-DD:banda\.$/, "Invalid channel '$1': use YYYY-MM-DD:band."],
+  [/^Data inválida: (.*)$/, "Invalid date: $1"],
 ]};
 
 const norm = (s) => String(s).replace(/\s+/g, " ").trim();

@@ -10,7 +10,8 @@ from sqlmodel import Session
 from .config import get_settings
 from .db import Chip, LocalRaster, Project
 from .geo import grid_from_chip
-from .imagery import ChipImage, get_chip_image, normalize_source
+from .imagery import (ChipImage, get_chip_image, get_scene_image, get_timeline, normalize_source,
+                      source_fingerprint)
 
 
 def safe_id(s: str) -> str:
@@ -47,3 +48,24 @@ def cache_path(project: Project, chip: Chip, source: dict) -> Path:
 def chip_image(session: Session, project: Project, chip: Chip, source: dict, refresh: bool = False) -> ChipImage:
     return get_chip_image(source, grid_from_chip(chip), cache_path(project, chip, source),
                           local_path=local_path_for(session, project, source), refresh=refresh)
+
+
+def _chip_dir(project: Project, chip: Chip) -> Path:
+    return get_settings().data_dir / "chips" / str(project.id) / str(chip.id)
+
+
+def scene_cache_path(project: Project, chip: Chip, source: dict, date: str) -> Path:
+    return _chip_dir(project, chip) / f"{safe_id(source['id'])}@{date}-{source_fingerprint(source)}.tif"
+
+
+def timeline_cache_path(project: Project, chip: Chip, source: dict) -> Path:
+    return _chip_dir(project, chip) / f"{safe_id(source['id'])}.timeline-{source_fingerprint(source)}.json"
+
+
+def chip_timeline(project: Project, chip: Chip, source: dict, refresh: bool = False) -> list[dict]:
+    return get_timeline(source, grid_from_chip(chip), timeline_cache_path(project, chip, source), refresh=refresh)
+
+
+def chip_scene(project: Project, chip: Chip, source: dict, date: str, refresh: bool = False) -> ChipImage:
+    return get_scene_image(source, grid_from_chip(chip), date, scene_cache_path(project, chip, source, date),
+                           refresh=refresh)

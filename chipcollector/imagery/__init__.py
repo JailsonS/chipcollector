@@ -14,11 +14,18 @@ Uma *fonte de imagem* (image source) é um dicionário salvo no projeto:
       "rgb": ["B04","B03","B02"],           # composição para visualização
       "raster_id": 3                        # apenas provider=local
     }
+
+Fontes do GEE também oferecem uma *linha do tempo*: a lista das imagens individuais (cenas ou compostos)
+do período que cobrem o chip. Cada imagem é buscada sozinha, com todas as bandas (inclusive as derivadas,
+como NDFI no sensor `landsat-32day`), e fica em cache por chip e data — ver `list_images` e `fetch_scene`.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +35,8 @@ import rasterio
 from PIL import Image
 
 from ..geo import ChipGrid
+from .landsat_ndfi import DERIVED_BANDS as NDFI_DERIVED, DERIVED_STRETCH as NDFI_STRETCH, \
+    SPECTRAL_BANDS as L32_BANDS
 
 # Bandas com nomes "canônicos" por sensor; cada provedor mapeia para seus próprios nomes de asset/banda.
 SENSORS: dict[str, dict[str, Any]] = {
@@ -71,6 +80,17 @@ SENSORS: dict[str, dict[str, Any]] = {
         "stretch": [0.0, 0.25],
         "since": "2015-12-01",
     },
+    "landsat-32day": {
+        "label": "Landsat C2 L2 compostos de 32 dias + frações/NDFI/NBR (30 m) — somente GEE",
+        "optical": True,
+        "bands": L32_BANDS + NDFI_DERIVED,
+        "derived": NDFI_DERIVED,  # calculadas pelo app (imagery/landsat_ndfi.py), sempre disponíveis nas imagens
+        "rgb": ["swir1", "nir", "red"],
+        "stretch": [0.0, 0.4],
+        # faixa de exibição por banda quando o usuário não informa mín./máx. (None = automático 2–98%)
+        "band_stretch": {**NDFI_STRETCH, "thermal": None},
+        "since": "1984-01-01",
+    },
     "custom": {"label": "Coleção personalizada (GEE)", "optical": True, "bands": [], "rgb": [], "stretch": None},
     "local": {"label": "Raster local enviado pelo usuário", "optical": True, "bands": [], "rgb": [], "stretch": None},
 }
@@ -81,7 +101,8 @@ PROVIDERS = {
     "earth_search": {"label": "Element84 Earth Search / AWS Open Data (STAC, gratuito)",
                      "sensors": ["sentinel-2"]},
     "gee": {"label": "Google Earth Engine (gratuito p/ ONGs, pesquisa e uso não comercial)",
-            "sensors": ["sentinel-2", "landsat", "landsat-legacy", "sentinel-1", "nicfi", "custom"]},
+            "sensors": ["sentinel-2", "landsat", "landsat-legacy", "landsat-32day", "sentinel-1", "nicfi", "custom"],
+            "timeline": True},
     "local": {"label": "Raster local (GeoTIFF/COG enviado)", "sensors": ["local"]},
 }
 
@@ -138,9 +159,80 @@ def fetch(source: dict[str, Any], grid: ChipGrid, *, local_path: str | None = No
     raise ImageryError(f"Provedor desconhecido: {prov}")
 
 
+def has_timeline(source: dict[str, Any]) -> bool:
+    return bool(PROVIDERS.get(source.get("provider"), {}).get("timeline"))
+
+
+def scene_bands(source: dict[str, Any]) -> list[str]:
+    """Bands fetched for each timeline image: the source's bands plus every derived band of the sensor."""
+    bands = list(source["bands"])
+    return bands + [b for b in SENSORS.get(source["sensor"], {}).get("derived", []) if b not in bands]
+
+
+def derived_bands(source: dict[str, Any]) -> list[str]:
+    return list(SENSORS.get(source["sensor"], {}).get("derived", []))
+
+
+def band_stretch(source: dict[str, Any], band: str) -> list[float] | None:
+    """Default display range of one band: per-band range of the sensor, else the source's stretch."""
+    per_band = SENSORS.get(source.get("sensor"), {}).get("band_stretch", {})
+    if band in per_band:
+        return per_band[band]
+    return source.get("stretch")
+
+
+def source_fingerprint(source: dict[str, Any]) -> str:
+    """Short hash of the settings that define which images a source returns (for cache names)."""
+    keys = ("provider", "sensor", "start", "end", "max_cloud", "collection", "bands", "scale", "offset")
+    blob = json.dumps({k: source.get(k) for k in keys}, sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode()).hexdigest()[:10]
+
+
+def list_images(source: dict[str, Any], grid: ChipGrid) -> list[dict[str, Any]]:
+    """Individual images of the source's period covering the chip, in chronological order."""
+    if source["provider"] == "gee":
+        from .gee import list_gee_images
+        return list_gee_images(source, grid)
+    raise ImageryError("A linha do tempo de imagens só está disponível para fontes do Google Earth Engine.")
+
+
+def fetch_scene(source: dict[str, Any], grid: ChipGrid, date: str) -> ChipImage:
+    if source["provider"] == "gee":
+        from .gee import fetch_gee_scene
+        return fetch_gee_scene(source, grid, date)
+    raise ImageryError("A linha do tempo de imagens só está disponível para fontes do Google Earth Engine.")
+
+
+def get_timeline(source: dict[str, Any], grid: ChipGrid, cache_path: Path, *,
+                 refresh: bool = False) -> list[dict[str, Any]]:
+    if cache_path.exists() and not refresh:
+        try:
+            return json.loads(cache_path.read_text())
+        except (OSError, ValueError):
+            pass
+    images = list_images(source, grid)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_name(f".{cache_path.name}.{uuid.uuid4().hex}")
+    tmp.write_text(json.dumps(images))
+    os.replace(tmp, cache_path)
+    return images
+
+
+def get_scene_image(source: dict[str, Any], grid: ChipGrid, date: str, cache_path: Path, *,
+                    refresh: bool = False) -> ChipImage:
+    if cache_path.exists() and not refresh:
+        return read_geotiff(cache_path)
+    img = fetch_scene(source, grid, date)
+    if img.data.shape[1:] != (grid.size_px, grid.size_px):
+        raise ImageryError(f"Imagem com dimensão inesperada {img.data.shape}")
+    write_geotiff(cache_path, img, grid)
+    return img
+
+
 # ---------------------------------------------------------------- cache em disco
 
 def write_geotiff(path: Path, img: ChipImage, grid: ChipGrid) -> None:
+    """Writes atomically (temp file + rename), so concurrent requests never read a half-written file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     profile = dict(driver="GTiff", width=grid.size_px, height=grid.size_px, count=img.data.shape[0],
                    dtype="float32", crs=grid.crs, transform=grid.transform, nodata=np.nan,
@@ -148,11 +240,16 @@ def write_geotiff(path: Path, img: ChipImage, grid: ChipGrid) -> None:
                    blockxsize=min(256, grid.size_px), blockysize=min(256, grid.size_px))
     if not profile["tiled"]:
         profile.pop("blockxsize"), profile.pop("blockysize")
-    with rasterio.open(path, "w", **profile) as dst:
-        dst.write(img.data.astype("float32"))
-        for i, name in enumerate(img.band_names, start=1):
-            dst.set_band_description(i, name)
-        dst.update_tags(chipcollector=json.dumps(img.meta, default=str))
+    tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.tif")
+    try:
+        with rasterio.open(tmp, "w", **profile) as dst:
+            dst.write(img.data.astype("float32"))
+            for i, name in enumerate(img.band_names, start=1):
+                dst.set_band_description(i, name)
+            dst.update_tags(chipcollector=json.dumps(img.meta, default=str))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def read_geotiff(path: Path) -> ChipImage:
@@ -213,17 +310,26 @@ def _normalize(band: np.ndarray, stretch: list[float] | None) -> np.ndarray:
     return np.clip((band - lo) / (hi - lo), 0, 1)
 
 
-def render_png(img: ChipImage, rgb: list[str], stretch: list[float] | None = None,
-               palette: list[tuple[int, int, int]] | None = None) -> bytes:
-    """RGB composite of up to 3 bands or, with `palette`, a single band (the first of `rgb`)
-    coloured by a linear ramp through the palette colours."""
-    idx = [i for i in (_band_index(img, b) for b in rgb[:3]) if i is not None]
-    if not idx:
-        idx = list(range(min(3, img.data.shape[0])))
+def _channel_stretches(stretch, n: int) -> list[list[float] | None]:
+    """`stretch` is None, one [lo, hi] for every channel, or one [lo, hi] / None per channel."""
+    if not stretch:
+        return [None] * n
+    if len(stretch) == 2 and all(isinstance(x, (int, float)) for x in stretch):
+        return [list(stretch)] * n
+    out = list(stretch)[:n]
+    return out + [None] * (n - len(out))
+
+
+def compose_png(channels: list[np.ndarray], stretch=None,
+                palette: list[tuple[int, int, int]] | None = None) -> bytes:
+    """PNG from 1–3 (H, W) arrays: an RGB composite or, with `palette`, the first array coloured by a
+    linear ramp through the palette colours. Arrays may come from different images (same grid)."""
+    if not channels:
+        raise ValueError("Nenhuma banda para exibir.")
     if palette:
-        band = img.data[idx[0]].astype("float32")
+        band = channels[0].astype("float32")
         valid = np.isfinite(band)
-        t = np.nan_to_num(_normalize(band, stretch))
+        t = np.nan_to_num(_normalize(band, _channel_stretches(stretch, 1)[0]))
         cols = np.array(palette if len(palette) > 1 else palette * 2, dtype="float32")
         pos = np.linspace(0, 1, len(cols))
         rgb_arr = np.stack([np.interp(t, pos, cols[:, k]) for k in range(3)], axis=-1)
@@ -231,17 +337,29 @@ def render_png(img: ChipImage, rgb: list[str], stretch: list[float] | None = Non
         rgba[..., :3] = np.clip(np.round(rgb_arr), 0, 255).astype("uint8")
         rgba[..., 3] = np.where(valid, 255, 0)
     else:
-        while len(idx) < 3:
-            idx.append(idx[-1])
-        arr = img.data[idx].astype("float32")
+        channels = list(channels[:3])
+        while len(channels) < 3:
+            channels.append(channels[-1])
+        arr = np.stack(channels).astype("float32")
         valid = np.isfinite(arr).all(axis=0)
-        out = np.stack([_normalize(arr[i], stretch) for i in range(3)])
+        st = _channel_stretches(stretch, 3)
+        out = np.stack([_normalize(arr[i], st[i]) for i in range(3)])
         rgba = np.zeros((arr.shape[1], arr.shape[2], 4), dtype="uint8")
         rgba[..., :3] = (np.nan_to_num(np.moveaxis(out, 0, -1)) * 255).astype("uint8")
         rgba[..., 3] = np.where(valid, 255, 0)
     buf = io.BytesIO()
     Image.fromarray(rgba, "RGBA").save(buf, format="PNG", optimize=True)
     return buf.getvalue()
+
+
+def render_png(img: ChipImage, rgb: list[str], stretch=None,
+               palette: list[tuple[int, int, int]] | None = None) -> bytes:
+    """RGB composite of up to 3 bands or, with `palette`, a single band (the first of `rgb`)
+    coloured by a linear ramp through the palette colours. `stretch`: see _channel_stretches."""
+    idx = [i for i in (_band_index(img, b) for b in rgb[:3]) if i is not None]
+    if not idx:
+        idx = list(range(min(3, img.data.shape[0])))
+    return compose_png([img.data[i] for i in idx], stretch, palette)
 
 
 def catalog() -> dict[str, Any]:

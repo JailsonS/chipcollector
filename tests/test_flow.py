@@ -375,3 +375,134 @@ def test_chip_neighbors(env):
     same = [c["id"] for c in chips if c["stratum"] == st]
     r = admin.get(f"/api/projects/{pid}/chips/{same[0]}/neighbors", params={"stratum": st}).json()
     assert r["total"] == len(same) and r["next"] == (same[1] if len(same) > 1 else None)
+
+
+# ------------------------------------------------------------------ GEE timeline / NDFI (Earth Engine mocked)
+
+def test_landsat_32day_source_and_bands():
+    from chipcollector.imagery import band_stretch, normalize_source, scene_bands
+    from chipcollector.imagery.landsat_ndfi import DERIVED_BANDS
+    s = normalize_source({"provider": "gee", "sensor": "landsat-32day", "start": "2024-01-01", "end": "2024-12-31"}, 30)
+    assert {"ndfi", "nbr", "gv", "shade", "gvs"} <= set(s["bands"]) and "thermal" in s["bands"]
+    # derived bands are always available on timeline images, even if the source exports fewer bands
+    s2 = dict(s, bands=["red", "nir", "swir1"])
+    assert scene_bands(s2) == ["red", "nir", "swir1"] + DERIVED_BANDS
+    assert band_stretch(s, "ndfi") == [-1.0, 1.0] and band_stretch(s, "red") == [0.0, 0.4]
+    assert band_stretch(s, "thermal") is None
+
+
+def test_group_images_by_day():
+    from chipcollector.imagery.gee import group_images
+    day = 86_400_000
+    t0 = 1_704_067_200_000  # 2024-01-01T00:00Z
+    rows = [{"time_start": t0 + 3 * day, "id": "B", "cloud": 40},
+            {"time_start": t0 + 3_600_000, "id": "A2", "cloud": 12.5},
+            {"time_start": t0, "id": "A1", "cloud": 30},
+            {"time_start": None, "id": "x"}]
+    out = group_images(rows, ["red", "nir", "ndfi"], ["ndfi", "nbr"])
+    assert [o["date"] for o in out] == ["2024-01-01", "2024-01-04"]
+    assert out[0]["n_scenes"] == 2 and out[0]["cloud"] == 12.5 and out[0]["time_start"] == t0
+    assert out[0]["bands"] == ["red", "nir"] and out[0]["derived_bands"] == ["ndfi"]
+
+
+def _gee_project(app, files, monkeypatch):
+    """Project with a Landsat 32-day GEE source; Earth Engine calls replaced by fakes."""
+    from chipcollector.imagery import ChipImage, gee, scene_bands
+    admin, pid, _ = _setup_project(app, files)
+    src = {"id": "l32", "label": "Landsat 32d", "provider": "gee", "sensor": "landsat-32day",
+           "start": "2024-01-01", "end": "2024-12-31"}
+    r = admin.patch(f"/api/projects/{pid}", json={"image_sources": [src]})
+    assert r.status_code == 200, r.text
+    calls = {"list": 0, "scene": []}
+    dates = ["2024-01-01", "2024-03-01", "2024-06-01"]
+
+    def fake_list(source, grid):
+        calls["list"] += 1
+        rows = [{"time_start": 1_704_067_200_000 + i * 86_400_000 * 60, "id": d.replace("-", "")} for i, d in enumerate(dates)]
+        out = gee.group_images(rows, scene_bands(source), ["gv", "npv", "soil", "cloud", "shade", "gvs", "ndfi", "nbr"])
+        for o, d in zip(out, dates):  # fixed dates regardless of the arithmetic above
+            o["date"] = d
+        return out
+
+    def fake_scene(source, grid, date):
+        calls["scene"].append(date)
+        bands = scene_bands(source)
+        n = grid.size_px
+        # every band of the image of `date` holds one constant: swir1=0.4 in Jan, nir=0 in Mar, ndfi=0 in Jun
+        val = {"2024-01-01": 0.4, "2024-03-01": 0.0, "2024-06-01": 0.0}[date]
+        data = np.full((len(bands), n, n), val, dtype="float32")
+        return ChipImage(data, bands, {"date": date})
+
+    monkeypatch.setattr(gee, "list_gee_images", fake_list)
+    monkeypatch.setattr(gee, "fetch_gee_scene", fake_scene)
+    cid = admin.get(f"/api/projects/{pid}/next").json()["chip_id"]
+    return admin, pid, cid, calls
+
+
+def test_gee_timeline_selection_and_cross_image_composite(env, monkeypatch):
+    app, files = env
+    admin, pid, cid, calls = _gee_project(app, files, monkeypatch)
+
+    # timeline: metadata only, ordered, cached per chip
+    r = admin.get(f"/api/chips/{cid}/timeline", params={"source": "l32"})
+    assert r.status_code == 200, r.text
+    tl = r.json()
+    assert [i["date"] for i in tl["images"]] == ["2024-01-01", "2024-03-01", "2024-06-01"]
+    assert "ndfi" in tl["images"][0]["derived_bands"] and "swir1" in tl["images"][0]["bands"]
+    assert tl["selected"] == [] and calls["scene"] == []
+    admin.get(f"/api/chips/{cid}/timeline", params={"source": "l32"})
+    assert calls["list"] == 1
+
+    # any project member can select images; selection is per project + source, sorted and de-duplicated
+    ann = client(app)
+    _signup(ann, "joana")
+    body = {"source_id": "l32", "images": [{"date": "2024-06-01", "id": "20240601"},
+                                          {"date": "2024-01-01", "id": "20240101"},
+                                          {"date": "2024-06-01", "id": "20240601"}]}
+    r = ann.put(f"/api/projects/{pid}/image-selection", json=body)
+    assert r.status_code == 200, r.text
+    assert [i["date"] for i in r.json()["images"]] == ["2024-01-01", "2024-06-01"]
+    assert [i["date"] for i in admin.get(f"/api/chips/{cid}/timeline", params={"source": "l32"}).json()["selected"]] \
+        == ["2024-01-01", "2024-06-01"]
+    assert admin.get(f"/api/projects/{pid}").json()["image_selection"]["l32"][1]["date"] == "2024-06-01"
+    assert ann.put(f"/api/projects/{pid}/image-selection",
+                   json={"source_id": "l32", "images": [{"date": "01/06/2024"}]}).status_code == 422
+    # incremental add/remove keeps what others selected
+    r = admin.patch(f"/api/projects/{pid}/image-selection",
+                    json={"source_id": "l32", "add": [{"date": "2024-03-01", "id": "20240301"}], "remove": ["2024-06-01"]})
+    assert [i["date"] for i in r.json()["images"]] == ["2024-01-01", "2024-03-01"]
+
+    # R = Jan SWIR1, G = Mar NIR, B = Jun NDFI -> one composite; each date fetched once
+    r = admin.get(f"/api/chips/{cid}/scenes.png", params={
+        "source": "l32", "r": "2024-01-01:swir1", "g": "2024-03-01:nir", "b": "2024-06-01:ndfi"})
+    assert r.status_code == 200, r.text
+    from PIL import Image
+    px = np.asarray(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+    # default ranges: reflectance 0–0.4 -> 0.4 = 255, 0 = 0; NDFI -1–1 -> 0 = 127
+    assert tuple(px[0, 0]) == (255, 0, 127, 255)
+    assert sorted(calls["scene"]) == ["2024-01-01", "2024-03-01", "2024-06-01"]
+    # changing one channel reuses the cached images
+    r = admin.get(f"/api/chips/{cid}/scenes.png", params={
+        "source": "l32", "r": "2024-01-01:nbr", "g": "2024-03-01:nir", "b": "2024-01-01:swir1"})
+    assert r.status_code == 200 and len(calls["scene"]) == 3
+
+    # single band with palette, explicit stretch, and errors
+    r = admin.get(f"/api/chips/{cid}/scenes.png", params={
+        "source": "l32", "r": "2024-06-01:ndfi", "palette": "#000000,#ffffff", "stretch": "-1,1"})
+    assert r.status_code == 200
+    assert admin.get(f"/api/chips/{cid}/scenes.png",
+                     params={"source": "l32", "r": "2024-01-01:nope"}).status_code == 400
+    assert admin.get(f"/api/chips/{cid}/scenes.png", params={"source": "l32", "r": "jan:red"}).status_code == 400
+    r = admin.get(f"/api/chips/{cid}/scene.tif", params={"source": "l32", "date": "2024-01-01"})
+    assert r.status_code == 200
+    with rasterio.open(io.BytesIO(r.content)) as ds:
+        assert "ndfi" in ds.descriptions and ds.crs is not None
+
+
+def test_timeline_rejects_non_gee_sources(env):
+    app, files = env
+    admin, pid, _ = _setup_project(app, files)
+    cid = admin.get(f"/api/projects/{pid}/next").json()["chip_id"]
+    assert admin.get(f"/api/chips/{cid}/timeline", params={"source": "mosaico"}).status_code == 400
+    assert admin.put(f"/api/projects/{pid}/image-selection",
+                     json={"source_id": "mosaico", "images": []}).status_code == 400
