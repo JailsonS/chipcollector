@@ -118,7 +118,9 @@ class ChipImage:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
-def normalize_source(src: dict[str, Any], default_res: float) -> dict[str, Any]:
+def normalize_source(src: dict[str, Any], default_res: float, *, strict: bool = False) -> dict[str, Any]:
+    """Fills defaults. Bands/RGB that don't belong to the sensor (e.g. left over after switching
+    Sentinel-2 -> Landsat) are dropped; with `strict` (when saving) they raise ImageryError instead."""
     s = dict(src)
     s.setdefault("provider", "planetary_computer")
     s.setdefault("sensor", "local" if s["provider"] == "local" else "sentinel-2")
@@ -127,8 +129,23 @@ def normalize_source(src: dict[str, Any], default_res: float) -> dict[str, Any]:
     if s["sensor"] not in PROVIDERS[s["provider"]]["sensors"]:
         raise ImageryError(f"Sensor '{s['sensor']}' não disponível no provedor '{s['provider']}'.")
     spec = SENSORS[s["sensor"]]
-    s["bands"] = list(s.get("bands") or spec["bands"])
-    s["rgb"] = list(s.get("rgb") or spec["rgb"] or s["bands"][:3])
+    given = list(s.get("bands") or [])
+    if spec["bands"] and given:  # sensor com bandas conhecidas: só aceita as dele
+        known = set(spec["bands"])
+        bad = [b for b in given + list(s.get("rgb") or []) if b not in known]
+        if bad and strict:
+            raise ImageryError(f"Fonte '{s.get('label') or s.get('id') or s['sensor']}': bandas {', '.join(dict.fromkeys(bad))} "
+                               f"não existem no sensor {s['sensor']}. Bandas disponíveis: {', '.join(spec['bands'])}.")
+        valid = [b for b in given if b in known]
+        if not valid:  # nenhuma banda do sensor: configuração de outro sensor; volta ao padrão, inclusive contraste
+            given, s["rgb"], s["stretch"] = [], None, None
+        else:
+            given = valid
+    s["bands"] = given or list(spec["bands"])
+    rgb = list(s.get("rgb") or [])
+    if spec["bands"] and any(b not in s["bands"] for b in rgb):
+        rgb = []
+    s["rgb"] = rgb or [b for b in spec["rgb"] if b in s["bands"]] or s["bands"][:3]
     if s.get("stretch") is None:
         s["stretch"] = spec.get("stretch")
     s.setdefault("max_cloud", 30)

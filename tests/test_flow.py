@@ -506,3 +506,30 @@ def test_timeline_rejects_non_gee_sources(env):
     assert admin.get(f"/api/chips/{cid}/timeline", params={"source": "mosaico"}).status_code == 400
     assert admin.put(f"/api/projects/{pid}/image-selection",
                      json={"source_id": "mosaico", "images": []}).status_code == 400
+
+
+def test_bands_left_over_from_another_sensor():
+    """Switching a source from Sentinel-2 to Landsat 32-day kept B02… and broke every GEE request."""
+    from chipcollector.imagery import ImageryError, normalize_source
+    stale = {"provider": "gee", "sensor": "landsat-32day", "start": "2024-01-01", "end": "2024-12-31",
+             "bands": ["B02", "B03", "B04", "B08"], "rgb": ["B04", "B03", "B02"], "stretch": [0, 0.3]}
+    s = normalize_source(stale, 30)
+    assert "B02" not in s["bands"] and "ndfi" in s["bands"] and s["rgb"] == ["swir1", "nir", "red"]
+    assert s["stretch"] == [0.0, 0.4]
+    mixed = normalize_source(dict(stale, bands=["red", "B08", "nir"], rgb=["B04", "nir", "red"]), 30)
+    assert mixed["bands"] == ["red", "nir"] and mixed["rgb"] == ["nir", "red"]
+    with pytest.raises(ImageryError, match="B02"):
+        normalize_source(stale, 30, strict=True)
+    # custom collections have no fixed band list: anything goes
+    c = normalize_source({"provider": "gee", "sensor": "custom", "collection": "x", "start": "2024-01-01",
+                          "end": "2024-02-01", "bands": ["b1"]}, 10, strict=True)
+    assert c["bands"] == ["b1"]
+
+
+def test_saving_source_with_foreign_bands_is_rejected(env):
+    app, files = env
+    admin, pid, _ = _setup_project(app, files)
+    r = admin.patch(f"/api/projects/{pid}", json={"image_sources": [
+        {"id": "l", "provider": "gee", "sensor": "landsat-32day", "start": "2024-01-01", "end": "2024-12-31",
+         "bands": ["B02", "B03"]}]})
+    assert r.status_code == 400 and "B02" in r.json()["detail"] and "ndfi" in r.json()["detail"]

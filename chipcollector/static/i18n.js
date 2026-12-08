@@ -280,6 +280,7 @@ const SERVER_PATTERNS = { en: [
   [/^Banda '(.*)' não existe na imagem de (.*)\.$/, "Band '$1' does not exist in the $2 image."],
   [/^Canal inválido '(.*)': use AAAA-MM-DD:banda\.$/, "Invalid channel '$1': use YYYY-MM-DD:band."],
   [/^Data inválida: (.*)$/, "Invalid date: $1"],
+  [/^Fonte '(.*)': bandas (.*) não existem no sensor (.*)\. Bandas disponíveis: (.*)\.$/, "Source '$1': bands $2 do not exist in sensor $3. Available bands: $4."],
 ]};
 
 const norm = (s) => String(s).replace(/\s+/g, " ").trim();

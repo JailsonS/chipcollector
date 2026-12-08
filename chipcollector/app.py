@@ -222,7 +222,7 @@ def _validate_sources(sources: list[dict], res: float) -> list[dict]:
     out, seen = [], set()
     for s in sources:
         try:
-            n = normalize_source(s, res)
+            n = normalize_source(s, res, strict=True)
         except ImageryError as e:
             raise HTTPException(400, str(e))
         if n["provider"] != "local" and not (n.get("start") and n.get("end")):

@@ -1166,6 +1166,9 @@ async function renderSetup() {
   const bindSourceRows = () => {
     $$(".source-row", srcBox).forEach((row) => {
       $("[name=provider]", row).onchange = () => { const cur = readSources(); draw(cur); };
+      // bandas, RGB e contraste são do sensor: ao trocar de sensor, voltam ao padrão dele
+      const sensorSel = $("[name=sensor]", row);
+      if (sensorSel) sensorSel.onchange = () => ["bands", "rgb", "stretch"].forEach((n) => { const el = $(`[name=${n}]`, row); if (el) el.value = ""; });
       $(".rmsrc", row).onclick = () => { row.remove(); };
     });
   };
